@@ -1,0 +1,16 @@
+*
+!*/
+!*.py
+!*.sh
+!*.md
+!*.patch
+!*.sha256
+!SHA256SUMS
+!.gitignore
+.venv/
+venvs/
+.cache/
+third_party/
+checkpoints/
+__pycache__/
+.env*

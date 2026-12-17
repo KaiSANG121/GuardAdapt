@@ -1,0 +1,197 @@
+--- a/guard_adapt/v4/v42_supervise.py
++++ b/guard_adapt/v4/v42_supervise.py
+@@ -1,5 +1,9 @@
+ """Detached supervision of the Dev worker with atomic stream recovery."""
+ import os
++import math
++import signal
++from pathlib import Path
++from .runtime import ROOT
+ import fcntl
+ import subprocess
+ import time
+@@ -19,41 +23,154 @@
+ 
+ 
+ def done():
+-    lock = OUT/"guardadapt_v4_dev_lock.json"
+-    gate = OUT/"phase_b_v42_seed0_gate.json"
+-    return lock.is_file() or (gate.is_file() and not read(gate)["phase_c_released"])
++    lock = OUT / "guardadapt_v4_dev_lock.json"
++    gate = OUT / "phase_b_v42_seed0_gate.json"
++    if lock.exists():
++        if read(lock)["status"] not in ("LOCKED", "NO_GO"):
++            raise ValueError("Unknown Dev lock")
++        return True
++    if not gate.exists():
++        return False
++    result = read(gate)
++    status = result["status"]
++    if (status not in ("PASS", "STOP", "HOLD")
++            or result["phase_c_released"] is not (status == "PASS")
++            or result["sealed_hits"] != 0):
++        raise ValueError("Inconsistent phase B gate")
++    return status != "PASS"
+ 
+ 
++def limits():
++    values = {k: int(os.environ["GA_" + k]) for k in
++              ("DEADLINE_EPOCH", "WAIT_SECONDS", "WORKER_SECONDS", "MAX_ATTEMPTS")}
++    if any(v <= 0 or not math.isfinite(v) for v in values.values()):
++        raise ValueError("All budgets must be positive")
++    return values
++
++
++def position():
++    path = OUT / "v42_progress.json"
++    row = read(path) if path.exists() else {}
++    # Disk telemetry can vary even if the worker repeatedly fails at one episode.
++    return {key: value for key, value in row.items()
++            if key not in ("free_bytes", "minimum_free_bytes", "utc_epoch")}
++
++
++def stop_owned(worker):
++    # Popen creates a new session. Never target a PID discovered via files/nvidia-smi.
++    if worker.poll() is None:
++        try:
++            os.killpg(worker.pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++        try:
++            worker.wait(timeout=10)
++        except subprocess.TimeoutExpired:
++            try:
++                os.killpg(worker.pid, signal.SIGKILL)
++            except ProcessLookupError:
++                pass
++            worker.wait(timeout=10)
++
++
++def supervise(cfg):
++    deadline = cfg["DEADLINE_EPOCH"]
++    end = time.monotonic() + (deadline - time.time())
++
++    def remaining(until):
++        seconds = min(until - time.monotonic(), end - time.monotonic(),
++                      deadline - time.time())
++        if seconds <= 0:
++            raise TimeoutError("Dev budget exhausted")
++        return seconds
++
++    journal = OUT / "v42_supervision.json"
++    if done():
++        return
++    remaining(end)
++    if journal.exists():
++        state = read(journal)
++        if (state["limits"] != cfg or state["status"] != "retry"
++                or type(state["attempts"]) is not int or state["attempts"] < 1
++                or type(state["consecutive"]) is not int
++                or not 1 <= state["consecutive"] <= state["attempts"]):
++            raise RuntimeError("Previous session needs review; no automatic takeover")
++    else:
++        if any((OUT / f).exists() for f in ("v42_progress.json", "v42_source_manifest.json",
++                                            "v42_matrix.json", "v42_gpu_sessions.jsonl",
++                                            "phase_b_v42_seed0_gate.json", "v42_gpu.log")):
++            raise RuntimeError("Existing Dev run without matching supervisor journal")
++        state = dict(limits=cfg, attempts=0, consecutive=0, last=None)
++
++    def record(status, **extra):
++        state.update(status=status, epoch=time.time(), **extra)
++        write(journal, state)
++
++    try:
++        while not done():
++            if state["attempts"] >= cfg["MAX_ATTEMPTS"] or state["consecutive"] >= 3:
++                raise RuntimeError("Attempt limit reached")
++            until = time.monotonic() + cfg["WAIT_SECONDS"]
++            while busy() or subprocess.check_output(
++                    ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
++                    text=True, timeout=min(10, remaining(until))).strip():
++                if done():
++                    return
++                sample()
++                time.sleep(min(3, remaining(until)))
++            remaining(until)
++            if done():
++                return
++            benchmark = read(OUT / "fast_eval_check.json")
++            if benchmark["status"] != "PASS" or benchmark["selected_mode"] != "P":
++                raise RuntimeError("Warm holdout gate did not release the worker")
++            sample()
++            record("starting", attempts=state["attempts"]+1)
++            with (OUT / "v42_gpu.log").open("a") as log:
++                remaining(end)
++                until = time.monotonic() + cfg["WORKER_SECONDS"]
++                worker = subprocess.Popen(["bash", str(LAUNCH), "guard_adapt.v4.v42_gpu"],
++                                          stdout=log, stderr=subprocess.STDOUT,
++                                          start_new_session=True)
++                try:
++                    record("running", pid=worker.pid)
++                    while worker.poll() is None:
++                        sample()
++                        time.sleep(min(10, remaining(until)))
++                finally:
++                    stop_owned(worker)
++            if done():
++                if worker.returncode:
++                    raise RuntimeError("Terminal evidence with nonzero exit; review required")
++                record("terminal", returncode=0)
++                return
++            pos = position()
++            failures = state["consecutive"] + 1 if pos == state["last"] else 1
++            record("retry", last=pos, consecutive=failures, returncode=worker.returncode)
++            if failures < 3 and state["attempts"] < cfg["MAX_ATTEMPTS"]:
++                time.sleep(min(15, remaining(end)))
++    except BaseException as error:
++        record("stopped", reason=type(error).__name__, detail=str(error)[:500])
++        raise
++
++
+ def main():
+-    os.environ["GUARD_ADAPT_VERSION"]="4.2"
++    os.environ["GUARD_ADAPT_VERSION"] = "4.2"
++    if Path(__file__).resolve() != ROOT / "guard_adapt/v4/v42_supervise.py":
++        raise RuntimeError("Refusing mismatched source and launch roots")
++    cfg = limits()
++    if done():
++        return
+     configure()
+     with (OUT/"supervisor.lock").open("a+") as handle:
+-        fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+-        failures = 0
+-        last_state = None
+-        while busy():
+-            sample()
+-            time.sleep(3)
+-        benchmark = read(OUT/"fast_eval_check.json")
+-        if benchmark["status"] != "PASS" or benchmark["selected_mode"] not in ("P",):
+-            raise RuntimeError("The warm 20-episode holdout check did not release the worker")
+-        while not done():
+-            sample()
+-            with (OUT/"v42_gpu.log").open("a") as log:
+-                worker = subprocess.Popen(["bash",str(LAUNCH),"guard_adapt.v4.v42_gpu"],
+-                                          stdout=log,stderr=subprocess.STDOUT)
+-                while worker.poll() is None:
+-                    sample()
+-                    time.sleep(10)
+-            if done() and worker.returncode == 0:
+-                break
+-            state = (OUT/"v42_progress.json").read_text() if (OUT/"v42_progress.json").exists() else None
+-            failures = failures + 1 if state == last_state else 1
+-            last_state = state
+-            print("worker exit",worker.returncode,"consecutive attempts at position",failures,flush=True)
+-            if failures >= 3:
+-                raise RuntimeError("Persistent worker failure; see v42_gpu.log")
+-            time.sleep(15)
++        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        def terminate(signum, frame):
++            raise SystemExit(128 + signum)
++        old = signal.signal(signal.SIGTERM, terminate)
++        try:
++            supervise(cfg)
++        finally:
++            signal.signal(signal.SIGTERM, old)
+ 
+ 
+ if __name__ == "__main__":
